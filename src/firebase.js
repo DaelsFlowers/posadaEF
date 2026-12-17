@@ -13,4 +13,4 @@ const app = initializeApp({
 export const db = getFirestore(app);
 export const QID = "principal";
 // PIN simple para entrar a /admin
-export const ADMIN_PIN = "posada2026";
+export const ADMIN_PIN = "codels";

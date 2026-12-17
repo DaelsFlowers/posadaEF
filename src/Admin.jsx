@@ -1,17 +1,38 @@
-import { useEffect, useState } from "react";
-import { collection, getDocs, orderBy, query } from "firebase/firestore";
+import { useEffect, useMemo, useState } from "react";
+import { collection, onSnapshot } from "firebase/firestore";
 import { db, QID, ADMIN_PIN } from "./firebase";
 import { TITLE, QUESTIONS } from "./questionnaire.js";
+import { TreeIcon } from "./Effects.jsx";
 
-const fmt = (ts) => (ts?.toDate ? ts.toDate().toLocaleString() : "");
+const PIN_KEY = "efawards_admin";
+const fmt = (ts) => (ts?.toDate ? ts.toDate().toLocaleString("es-MX") : "");
+const slug = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-");
 
 function downloadCSV(rows, filename) {
   const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  // BOM para que Excel respete acentos y la Ñ
   const csv = "﻿" + rows.map((r) => r.map(esc).join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  a.href = url;
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Conteo de votos por candidato, de mayor a menor (solo opciones válidas)
+function tally(q, responses) {
+  const counts = Object.fromEntries(q.options.map((o) => [o, 0]));
+  let total = 0;
+  responses.forEach((r) => {
+    const v = r.answers?.[q.id];
+    if (Object.prototype.hasOwnProperty.call(counts, v)) { counts[v]++; total++; }
+  });
+  const ranking = q.options.map((o) => [o, counts[o]]).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const top = ranking[0]?.[1] || 0;
+  return { ranking, total, top, winners: top ? ranking.filter(([, n]) => n === top).map(([o]) => o) : [] };
 }
 
 function Login({ onOk }) {
@@ -19,104 +40,154 @@ function Login({ onOk }) {
   const [err, setErr] = useState("");
   const go = (e) => {
     e.preventDefault();
-    if (pin === ADMIN_PIN) { sessionStorage.setItem("pin", "1"); onOk(); }
-    else setErr("PIN incorrecto.");
+    if (pin.trim() === ADMIN_PIN) {
+      try { sessionStorage.setItem(PIN_KEY, "1"); } catch { /* sin almacenamiento */ }
+      onOk();
+    } else setErr("PIN incorrecto.");
   };
   return (
     <div className="wrap">
-      <form className="card" onSubmit={go}>
-        <div className="big-emoji">🔐</div>
+      <form className="card center" onSubmit={go}>
+        <TreeIcon />
         <h1>Administrador</h1>
-        <label>PIN<input type="password" value={pin} onChange={(e) => setPin(e.target.value)} /></label>
+        <p className="sub">{TITLE} · resultados</p>
+        <label className="field">PIN
+          <input type="password" value={pin} autoFocus onChange={(e) => { setPin(e.target.value); setErr(""); }} />
+        </label>
         {err && <p className="error">{err}</p>}
-        <p><button className="primary-block">Entrar</button></p>
+        <button className="primary-block" disabled={!pin}>Entrar</button>
+        <p><a className="link" href="/">← Volver a la votación</a></p>
       </form>
     </div>
   );
 }
 
 export default function Admin() {
-  const [pinOk, setPinOk] = useState(sessionStorage.getItem("pin") === "1");
-  const qn = { title: TITLE, status: "active" };
-  const questions = QUESTIONS;
-  const [responses, setResponses] = useState([]);
+  const [pinOk, setPinOk] = useState(() => {
+    try { return sessionStorage.getItem(PIN_KEY) === "1"; } catch { return false; }
+  });
+  const [responses, setResponses] = useState(null);
   const [sel, setSel] = useState(QUESTIONS[0].id);
   const [msg, setMsg] = useState("");
 
+  // Resultados en vivo: se actualiza solo cuando alguien vota
+  useEffect(() => {
+    if (!pinOk) return;
+    return onSnapshot(
+      collection(db, "questionnaires", QID, "responses"),
+      (snap) => {
+        setMsg("");
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        list.sort((a, b) => (b.submittedAt?.toMillis?.() ?? Infinity) - (a.submittedAt?.toMillis?.() ?? Infinity));
+        setResponses(list);
+      },
+      (e) => setMsg("No se pudieron leer los resultados: " + (e.code || e.message))
+    );
+  }, [pinOk]);
 
-  const load = async () => {
-    setMsg("");
-    try {
-      const rs = await getDocs(query(collection(db, "questionnaires", QID, "responses"), orderBy("submittedAt", "desc")));
-      setResponses(rs.docs.map((d) => ({ id: d.id, ...d.data() })));
-    } catch (e) { setMsg("Error: " + e.message + ""); }
-  };
-
-  const isAdminUser = pinOk;
-  useEffect(() => { if (isAdminUser) load(); }, [isAdminUser]);
+  const results = useMemo(
+    () => (responses ? Object.fromEntries(QUESTIONS.map((q) => [q.id, tally(q, responses)])) : {}),
+    [responses]
+  );
 
   if (!pinOk) return <Login onOk={() => setPinOk(true)} />;
 
-  const q = questions.find((x) => x.id === sel);
-  const answered = responses.filter((r) => r.answers?.[sel] !== undefined && r.answers[sel] !== "");
-  const groups = {};
-  if (q?.type === "select") answered.forEach((r) => { groups[r.answers[sel]] = (groups[r.answers[sel]] || 0) + 1; });
+  const logout = () => {
+    try { sessionStorage.removeItem(PIN_KEY); } catch { /* nada */ }
+    setPinOk(false);
+  };
+
+  const q = QUESTIONS.find((x) => x.id === sel);
+  const r = results[sel];
+  const voters = (responses || []).filter((x) => x.answers?.[sel]);
 
   const exportAll = () =>
     downloadCSV(
-      [["Nombre", "Fecha", ...questions.map((x) => x.text)],
-       ...responses.map((r) => [r.participantName, fmt(r.submittedAt), ...questions.map((x) => r.answers?.[x.id] ?? "")])],
-      "resultados.csv"
+      [["Nombre", "Fecha", ...QUESTIONS.map((x) => x.text)],
+       ...responses.map((x) => [x.participantName, fmt(x.submittedAt), ...QUESTIONS.map((c) => x.answers?.[c.id] ?? "")])],
+      "ef-awards-votos.csv"
+    );
+  const exportSummary = () =>
+    downloadCSV(
+      [["Categoría", "Lugar", "Empleado", "Votos"],
+       ...QUESTIONS.flatMap((c) => results[c.id].ranking.map(([o, n], i) => [c.text, i + 1, o, n]))],
+      "ef-awards-conteo.csv"
     );
   const exportQ = () =>
-    downloadCSV([["Nombre", "Fecha", "Respuesta"], ...answered.map((r) => [r.participantName, fmt(r.submittedAt), r.answers[sel]])],
-      "pregunta.csv");
+    downloadCSV([["Votante", "Fecha", "Votó por"], ...voters.map((x) => [x.participantName, fmt(x.submittedAt), x.answers[sel]])],
+      `ef-awards-${slug(q.text)}.csv`);
 
   return (
     <div className="wrap wide">
-      <div className="row" style={{ justifyContent: "space-between" }}>
+      <div className="admin-head">
         <h1>Panel de resultados</h1>
-        <button className="secondary" onClick={() => { sessionStorage.removeItem("pin"); setPinOk(false); }}>Salir</button>
+        <button className="secondary small" onClick={logout}>Salir</button>
       </div>
       {msg && <p className="error">{msg}</p>}
-      {(
+      {!responses && !msg && <p className="muted">Cargando resultados…</p>}
+
+      {responses && (
         <>
-          <div className="card row" style={{ justifyContent: "space-between" }}>
+          <div className="card stats">
             <div>
-              <h2>{qn.title}</h2>
-              <b>{responses.length}</b> personas han votado · Estado: <b>{qn.status === "active" ? "Abierto" : "Cerrado"}</b>
+              <h2>{TITLE}</h2>
+              <span className="big">{responses.length}</span> {responses.length === 1 ? "persona ha votado" : "personas han votado"}
+              <span className="live">● en vivo</span>
             </div>
             <div className="row">
-              <button onClick={exportAll}>Exportar todo (CSV/Excel)</button>
+              <button className="small" disabled={!responses.length} onClick={exportSummary}>Exportar conteo</button>
+              <button className="small" disabled={!responses.length} onClick={exportAll}>Exportar votos</button>
             </div>
           </div>
 
           <div className="card">
+            <h2>Ganadores por categoría</h2>
+            <div className="tscroll"><table>
+              <thead><tr><th>Categoría</th><th>Ganador</th><th>Votos</th></tr></thead>
+              <tbody>
+                {QUESTIONS.map((c) => {
+                  const t = results[c.id];
+                  return (
+                    <tr key={c.id} className="clickable" onClick={() => setSel(c.id)}>
+                      <td><b>{c.text}</b>{c.desc && <div className="desc small">{c.desc}</div>}</td>
+                      <td>{t.winners.length ? t.winners.join(" / ") + (t.winners.length > 1 ? " (empate)" : "") : "—"}</td>
+                      <td>{t.top}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table></div>
+          </div>
+
+          <div className="card">
             <div className="row" style={{ justifyContent: "space-between" }}>
-              <h2>Votos por categoría</h2>
-              <button className="secondary" onClick={exportQ}>Exportar esta pregunta</button>
+              <h2 style={{ margin: 0 }}>Votos por categoría</h2>
+              <button className="secondary small" disabled={!voters.length} onClick={exportQ}>Exportar categoría</button>
             </div>
             <select value={sel} onChange={(e) => setSel(e.target.value)}>
-              {questions.map((x, i) => <option key={x.id} value={x.id}>{i + 1}. {x.text}</option>)}
+              {QUESTIONS.map((x, i) => <option key={x.id} value={x.id}>{i + 1}. {x.text}</option>)}
             </select>
 
-            {q?.type === "select" && (
-              <div style={{ margin: "16px 0" }}>
-                {[...(q.options || [])].sort((a, b) => (groups[b] || 0) - (groups[a] || 0)).map((o) => (
-                  <div key={o} style={{ marginBottom: 8 }}>
-                    {o}: <b>{groups[o] || 0}</b>
-                    <div className="bar"><div style={{ width: `${answered.length ? ((groups[o] || 0) / answered.length) * 100 : 0}%` }} /></div>
+            {q.desc && <p className="desc">{q.desc}</p>}
+            <div style={{ margin: "16px 0" }}>
+              {r.ranking.map(([o, n]) => (
+                <div key={o} className={"rank" + (n && n === r.top ? " win" : "")}>
+                  <div className="rank-row">
+                    <span>{n && n === r.top ? "🏆 " : ""}{o}</span>
+                    <b>{n} {n === 1 ? "voto" : "votos"}</b>
                   </div>
-                ))}
-              </div>
-            )}
+                  <div className="bar"><div style={{ width: `${r.total ? (n / r.total) * 100 : 0}%` }} /></div>
+                </div>
+              ))}
+            </div>
 
             <div className="tscroll"><table>
-              <thead><tr><th>Participante</th><th>Respuesta</th><th>Fecha</th></tr></thead>
+              <thead><tr><th>Votante</th><th>Votó por</th><th>Fecha</th></tr></thead>
               <tbody>
-                {answered.map((r) => (
-                  <tr key={r.id}><td>{r.participantName}</td><td>{r.answers[sel]}</td><td>{fmt(r.submittedAt)}</td></tr>
+                {voters.map((x) => (
+                  <tr key={x.id}><td>{x.participantName}</td><td>{x.answers[sel]}</td><td>{fmt(x.submittedAt)}</td></tr>
                 ))}
+                {!voters.length && <tr><td colSpan={3} className="empty">Aún no hay votos.</td></tr>}
               </tbody>
             </table></div>
           </div>
@@ -124,9 +195,12 @@ export default function Admin() {
           <div className="card">
             <h2>Quién votó</h2>
             <div className="tscroll"><table>
-              <thead><tr><th>Nombre</th><th>Fecha de envío</th></tr></thead>
+              <thead><tr><th>#</th><th>Nombre</th><th>Fecha de envío</th></tr></thead>
               <tbody>
-                {responses.map((r) => <tr key={r.id}><td>{r.participantName}</td><td>{fmt(r.submittedAt)}</td></tr>)}
+                {responses.map((x, i) => (
+                  <tr key={x.id}><td>{responses.length - i}</td><td>{x.participantName}</td><td>{fmt(x.submittedAt)}</td></tr>
+                ))}
+                {!responses.length && <tr><td colSpan={3} className="empty">Aún no hay votos.</td></tr>}
               </tbody>
             </table></div>
           </div>
