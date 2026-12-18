@@ -15,6 +15,7 @@ export const EMPLEADOS = [
   "CERVANTES MOCTEZUMA ASHELY ANDRES",
   "GARCIA CARRILLO ESTEFANY",
   "DANIEL FLORES RIVAS",
+  "SARAHI FLORES",
 ];
 
 // [nombre de la categoría, descripción]
